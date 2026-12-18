@@ -120,6 +120,13 @@ public:
   /// wavefront size, so a work-group may fit in a single wavefront.
   bool isSingleWavefrontWorkgroup(const Function &F) const;
 
+  /// \returns true if entry function \p F has the "amdgpu-exclusive-simd"
+  /// attribute and can use it: the function does not use dynamic VGPRs, and
+  /// its work-group size puts at most one wave on each SIMD. Such a function
+  /// runs with one wave per SIMD and reserves the whole VGPR file, so no other
+  /// wave shares its SIMD.
+  bool isExclusiveSIMD(const Function &F) const;
+
   /// \returns The required size of workgroups that will be used to execute \p F
   /// in the \p Dim dimension, if it is known (from `!reqd_work_group_size`
   /// metadata. Otherwise, returns std::nullopt.

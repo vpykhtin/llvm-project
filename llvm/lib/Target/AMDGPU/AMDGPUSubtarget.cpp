@@ -231,10 +231,24 @@ AMDGPUSubtarget::getWavesPerEU(std::pair<unsigned, unsigned> FlatWorkGroupSizes,
   // Default minimum/maximum number of waves per execution unit.
   std::pair<unsigned, unsigned> Default(1, getMaxWavesPerEU());
 
-  // Requested minimum/maximum number of waves per execution unit.
+  // Requested minimum/maximum number of waves per execution unit. An exclusive
+  // SIMD function runs with one wave per SIMD.
   std::pair<unsigned, unsigned> Requested =
-      AMDGPU::getIntegerPairAttribute(F, "amdgpu-waves-per-eu", Default, true);
+      isExclusiveSIMD(F) ? std::pair<unsigned, unsigned>(1, 1)
+                         : AMDGPU::getIntegerPairAttribute(
+                               F, "amdgpu-waves-per-eu", Default, true);
   return getEffectiveWavesPerEU(Requested, FlatWorkGroupSizes, LDSBytes);
+}
+
+bool AMDGPUSubtarget::isExclusiveSIMD(const Function &F) const {
+  if (!F.hasFnAttribute("amdgpu-exclusive-simd") ||
+      !AMDGPU::isEntryFunctionCC(F.getCallingConv()) ||
+      AMDGPU::getDynamicVGPRBlockSize(F) != 0)
+    return false;
+  // With the whole VGPR file reserved, only one wave fits on a SIMD. A
+  // work-group must be resident at once, so a larger work-group could never
+  // be dispatched.
+  return getWavesPerEUForWorkGroup(getFlatWorkGroupSizes(F).second) == 1;
 }
 
 std::optional<unsigned>

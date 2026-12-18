@@ -64,6 +64,8 @@ static cl::opt<unsigned, false, MFMAPaddingRatioParser>
 
 static bool shouldRunLdsBranchVmemWARHazardFixup(const MachineFunction &MF,
                                                  const GCNSubtarget &ST);
+static bool isTransResultHazardFreeExclusiveSIMD(const MachineFunction &MF,
+                                                 const GCNSubtarget &ST);
 
 GCNHazardRecognizer::GCNHazardRecognizer(
     const MachineFunction &MF, GCNHazardRecognizer::OperatingMode Mode,
@@ -74,7 +76,8 @@ GCNHazardRecognizer::GCNHazardRecognizer(
       ClauseUses(TRI.getNumRegUnits()), ClauseDefs(TRI.getNumRegUnits()) {
   MaxLookAhead = MF.getRegInfo().isPhysRegUsed(AMDGPU::AGPR0) ? 19 : 5;
   RunLdsBranchVmemWARHazardFixup = shouldRunLdsBranchVmemWARHazardFixup(MF, ST);
-  if (isHazardRecognizerMode() && ST.hasTransResultHazard()) {
+  if (isHazardRecognizerMode() && ST.hasTransResultHazard() &&
+      !isTransResultHazardFreeExclusiveSIMD(MF, ST)) {
     initTransResultDefUnits();
     MemoryWaitsForVALU = !AMDGPU::isExpertSchedulingMode(ST, MF.getFunction());
   }
@@ -4753,6 +4756,100 @@ bool GCNHazardRecognizer::fixTDMContextSaveHazard(MachineInstr *MI) {
 // the type of each access can decide whether it needs the wait. The wait goes
 // before the bundle, so it does not split a memory clause or an s_getpc
 // sequence, unless the producer is in the same bundle.
+
+// Memory instructions that do not cause the TRANS result hazard when their wave
+// is alone on its SIMD. These are tested on gfx1250 hardware with one wave per
+// SIMD; add an instruction only after the same test.
+static bool isTransResultHazardFreeLoad(unsigned Opc) {
+  switch (Opc) {
+  case AMDGPU::DS_READ_B64:
+  case AMDGPU::DS_READ_B64_gfx9:
+  case AMDGPU::DS_READ_B128:
+  case AMDGPU::DS_READ_B128_gfx9:
+  case AMDGPU::DS_READ_B96:
+  case AMDGPU::DS_READ_B96_gfx9:
+  case AMDGPU::DS_READ2_B32:
+  case AMDGPU::DS_READ2_B32_gfx9:
+  case AMDGPU::DS_READ2_B64:
+  case AMDGPU::DS_READ2_B64_gfx9:
+  case AMDGPU::DS_READ2ST64_B32:
+  case AMDGPU::DS_READ2ST64_B32_gfx9:
+  case AMDGPU::DS_LOAD_TR4_B64:
+  case AMDGPU::DS_LOAD_TR8_B64:
+  case AMDGPU::DS_LOAD_TR6_B96:
+  case AMDGPU::DS_LOAD_TR16_B128:
+  case AMDGPU::DS_BPERMUTE_B32:
+  case AMDGPU::DS_ADD_RTN_U32:
+  case AMDGPU::DS_ADD_RTN_U32_gfx9:
+  case AMDGPU::GLOBAL_LOAD_DWORD:
+  case AMDGPU::GLOBAL_LOAD_DWORD_SADDR:
+  case AMDGPU::GLOBAL_LOAD_DWORDX2:
+  case AMDGPU::GLOBAL_LOAD_DWORDX2_SADDR:
+  case AMDGPU::GLOBAL_LOAD_DWORDX4:
+  case AMDGPU::GLOBAL_LOAD_DWORDX4_SADDR:
+  case AMDGPU::GLOBAL_LOAD_DWORDX3:
+  case AMDGPU::GLOBAL_LOAD_DWORDX3_SADDR:
+  case AMDGPU::GLOBAL_LOAD_TR4_B64:
+  case AMDGPU::GLOBAL_LOAD_TR4_B64_SADDR:
+  case AMDGPU::GLOBAL_LOAD_TR_B64_w32:
+  case AMDGPU::GLOBAL_LOAD_TR_B64_w32_SADDR:
+  case AMDGPU::GLOBAL_LOAD_TR6_B96:
+  case AMDGPU::GLOBAL_LOAD_TR6_B96_SADDR:
+  case AMDGPU::GLOBAL_LOAD_TR_B128_w32:
+  case AMDGPU::GLOBAL_LOAD_TR_B128_w32_SADDR:
+  case AMDGPU::GLOBAL_LOAD_UBYTE:
+  case AMDGPU::GLOBAL_LOAD_UBYTE_SADDR:
+  case AMDGPU::GLOBAL_LOAD_SHORT_D16:
+  case AMDGPU::GLOBAL_LOAD_SHORT_D16_SADDR:
+  case AMDGPU::GLOBAL_LOAD_SHORT_D16_t16:
+  case AMDGPU::GLOBAL_LOAD_SHORT_D16_SADDR_t16:
+  case AMDGPU::GLOBAL_ATOMIC_ADD_RTN:
+  case AMDGPU::GLOBAL_ATOMIC_ADD_SADDR_RTN:
+  case AMDGPU::GLOBAL_LOAD_ASYNC_TO_LDS_B32:
+  case AMDGPU::GLOBAL_LOAD_ASYNC_TO_LDS_B32_SADDR:
+  case AMDGPU::SCRATCH_LOAD_DWORD:
+  case AMDGPU::SCRATCH_LOAD_DWORD_SADDR:
+  case AMDGPU::SCRATCH_LOAD_DWORD_ST:
+  case AMDGPU::SCRATCH_LOAD_DWORD_SVS:
+  case AMDGPU::SCRATCH_LOAD_DWORDX4:
+  case AMDGPU::SCRATCH_LOAD_DWORDX4_SADDR:
+  case AMDGPU::SCRATCH_LOAD_DWORDX4_ST:
+  case AMDGPU::SCRATCH_LOAD_DWORDX4_SVS:
+  case AMDGPU::FLAT_LOAD_DWORD:
+  case AMDGPU::FLAT_LOAD_DWORD_SADDR:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_OFFEN:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_OFFEN_exact:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_IDXEN:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_IDXEN_exact:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_BOTHEN:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_BOTHEN_exact:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_OFFSET:
+  case AMDGPU::BUFFER_LOAD_DWORD_VBUFFER_OFFSET_exact:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// An exclusive SIMD function has no TRANS result hazard if it has no calls or
+// inline asm, and all its loads are known not to cause the hazard. With one
+// wave per SIMD, only the loads of the wave itself can cause it.
+static bool isTransResultHazardFreeExclusiveSIMD(const MachineFunction &MF,
+                                                 const GCNSubtarget &ST) {
+  if (!ST.isExclusiveSIMD(MF.getFunction()))
+    return false;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &I : MBB.instrs()) {
+      if (I.isCall() || I.isInlineAsm())
+        return false;
+      if ((SIInstrInfo::isVMEM(I) || SIInstrInfo::isDS(I) ||
+           SIInstrInfo::usesTENSOR_CNT(I)) &&
+          I.mayLoad() && !isTransResultHazardFreeLoad(I.getOpcode()))
+        return false;
+    }
+  }
+  return true;
+}
 
 // Collect the register units that TRANS instructions of MF write. Leave the
 // set empty if there are none.

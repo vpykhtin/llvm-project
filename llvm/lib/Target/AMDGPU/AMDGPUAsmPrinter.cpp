@@ -475,6 +475,40 @@ const AMDGPUMCExpr *createOccupancy(unsigned InitOcc, const MCExpr *NumSGPRs,
                               Ctx);
 }
 
+// The minimum number of VGPRs that F allocates for its waves-per-EU range. An
+// exclusive SIMD function allocates the whole VGPR file, so no other wave fits
+// on its SIMD.
+static unsigned getMinNumVGPRsForWavesPerEU(const Function &F,
+                                            const GCNSubtarget &STM,
+                                            const SIMachineFunctionInfo &MFI) {
+  if (STM.isExclusiveSIMD(F))
+    return STM.getTotalNumVGPRs();
+  return STM.getMinNumVGPRs(MFI.getMaxWavesPerEU(),
+                            MFI.getDynamicVGPRBlockSize());
+}
+
+// Warns if F has the "amdgpu-exclusive-simd" attribute and cannot use it, or if
+// the attribute overrides an "amdgpu-waves-per-eu" request.
+static void diagnoseExclusiveSIMD(const Function &F, const GCNSubtarget &STM) {
+  if (!F.hasFnAttribute("amdgpu-exclusive-simd"))
+    return;
+  std::string Msg;
+  if (!STM.isExclusiveSIMD(F)) {
+    Msg = "'amdgpu-exclusive-simd' in '" + F.getName().str() +
+          "' is ignored: it requires a kernel without dynamic VGPRs and with "
+          "at most one wave per SIMD in a work-group";
+  } else if (AMDGPU::getIntegerPairAttribute(F, "amdgpu-waves-per-eu", {1, 0},
+                                             true)
+                 .first > 1) {
+    Msg = "'amdgpu-exclusive-simd' in '" + F.getName().str() +
+          "' overrides 'amdgpu-waves-per-eu': the kernel runs with one wave "
+          "per SIMD";
+  } else {
+    return;
+  }
+  F.getContext().diagnose(DiagnosticInfoGeneric(Msg, DS_Warning));
+}
+
 // Diagnoses an "amdgpu-waves-per-eu" request that the final occupancy does not
 // meet. Returns true if a diagnostic was emitted.
 static bool diagnoseUnmetWavesPerEU(const Function &F,
@@ -599,8 +633,7 @@ void AMDGPUAsmPrinter::validateMCResourceInfo(Function &F) {
                            static_cast<uint32_t>(NumVgpr));
       uint64_t NumVGPRsForWavesPerEU =
           std::max({TotalNumVgpr, (uint64_t)1,
-                    (uint64_t)STM.getMinNumVGPRs(
-                        MaxWaves, MFI.getDynamicVGPRBlockSize())});
+                    (uint64_t)getMinNumVGPRsForWavesPerEU(F, STM, MFI)});
       uint64_t NumSGPRsForWavesPerEU = std::max(
           {NumSgpr, (uint64_t)1, (uint64_t)STM.getMinNumSGPRs(MaxWaves)});
       const MCExpr *OccupancyExpr = createOccupancy(
@@ -610,6 +643,7 @@ void AMDGPUAsmPrinter::validateMCResourceInfo(Function &F) {
           MFI.getDynamicVGPRBlockSize(), STM, OutContext);
       uint64_t Occupancy;
       if (TryGetMCExprValue(OccupancyExpr, Occupancy) &&
+          !STM.isExclusiveSIMD(F) &&
           diagnoseUnmetWavesPerEU(F, MFI, Occupancy))
         return;
     }
@@ -1399,11 +1433,10 @@ void AMDGPUAsmPrinter::getSIProgramInfo(SIProgramInfo &ProgInfo,
       AMDGPUMCExpr::createMax({ProgInfo.NumSGPR, CreateExpr(1ul),
                                CreateExpr(STM.getMinNumSGPRs(MaxWaves))},
                               Ctx);
-  ProgInfo.NumVGPRsForWavesPerEU =
-      AMDGPUMCExpr::createMax({ProgInfo.NumVGPR, CreateExpr(1ul),
-                               CreateExpr(STM.getMinNumVGPRs(
-                                   MaxWaves, MFI->getDynamicVGPRBlockSize()))},
-                              Ctx);
+  ProgInfo.NumVGPRsForWavesPerEU = AMDGPUMCExpr::createMax(
+      {ProgInfo.NumVGPR, CreateExpr(1ul),
+       CreateExpr(getMinNumVGPRsForWavesPerEU(F, STM, *MFI))},
+      Ctx);
 
   if (STM.getGeneration() <= AMDGPUSubtarget::SEA_ISLANDS ||
       STM.hasSGPRInitBug()) {
@@ -1582,8 +1615,10 @@ void AMDGPUAsmPrinter::getSIProgramInfo(SIProgramInfo &ProgInfo,
       ProgInfo.NumSGPRsForWavesPerEU, ProgInfo.NumVGPRsForWavesPerEU,
       MFI->getDynamicVGPRBlockSize(), STM, Ctx);
 
+  diagnoseExclusiveSIMD(F, STM);
   uint64_t Occupancy;
-  if (TryGetMCExprValue(ProgInfo.Occupancy, Occupancy))
+  if (TryGetMCExprValue(ProgInfo.Occupancy, Occupancy) &&
+      !STM.isExclusiveSIMD(F))
     diagnoseUnmetWavesPerEU(F, *MFI, Occupancy);
 }
 
